@@ -44,7 +44,10 @@ def readiness(tx: Tx, node, spec: dict, proposed: dict, name: str) -> list[str]:
         reasons.append("gateway_retired")
     if tx.now >= spec["until"]:
         reasons.append("release_expired")
-    pending = tx.one("SELECT release FROM deployment WHERE gateway=? AND state='pending'", (node["code"],))
+    pending = tx.one(
+        "SELECT release FROM deployment WHERE gateway=? AND state IN ('pending','armed','cancelling')",
+        (node["code"],),
+    )
     if pending and pending["release"] != name:
         reasons.append("gateway_pending")
     try:

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import hmac
 
-from .. import codec as c, policy, wire
+from .. import codec as c, wire
 from ..storage import Tx, unpack
+from . import booking
 
 MAX_PENDING = 5000
 MAX_EXPORT = 100
@@ -51,12 +52,8 @@ def append(tx: Tx, node, key: bytes, kind: str, fields: dict) -> dict:
 
 
 def manifest_packet(message, key: bytes) -> tuple[dict, str]:
-    signed = wire.receive(message, "controller", key)
-    packet = c.object_of(signed, {"kind": c.choice("manifest"), "manifest": policy.manifest, "digest": c.hexdigest})
-    body = packet["manifest"]
-    if c.canonical(packet) != c.canonical(signed) or not hmac.compare_digest(c.digest(body), packet["digest"]):
-        raise c.Rejected("manifest_mismatch", "策略内容与随附摘要不一致")
-    return body, packet["digest"]
+    body, fingerprint, _ = booking.manifest_packet(message, key)
+    return body, fingerprint
 
 
 def current(tx: Tx, node):
@@ -66,46 +63,7 @@ def current(tx: Tx, node):
 
 
 def apply(tx: Tx, signed, key: bytes, *, refuse: bool = False) -> dict:
-    node = verify_appliance(tx, key)
-    body, fingerprint = manifest_packet(signed, key)
-    if body["gateway"] != node["code"]:
-        raise c.Rejected("wrong_gateway", "策略不属于该网关")
-    generation = body["generation"]
-    old = tx.one("SELECT * FROM installed WHERE generation=?", (generation,))
-    failed = tx.one("SELECT * FROM refusal WHERE generation=?", (generation,))
-    if old or failed:
-        previous = old or failed
-        if previous["digest"] != fingerprint:
-            raise c.Rejected("generation_conflict", "该代际已经收到不同策略内容")
-        return {
-            "generation": generation, "result": "applied" if old else "rejected",
-            "replayed": True, "current_generation": node["generation"],
-        }
-    if body["created_at"] > tx.now:
-        raise c.Rejected("manifest_in_future", "策略的签发时间晚于本机当前时间")
-    if body["parent"] != node["generation"] or generation <= node["generation"]:
-        raise c.Rejected("parent_mismatch", "策略不衔接本机已经应用的代际")
-    newest_refusal = tx.one("SELECT coalesce(max(generation),0) as n FROM refusal")["n"]
-    if generation < newest_refusal:
-        raise c.Rejected("generation_regression", "网关已有更新的交付裁决")
-    expired = tx.now >= body["until"]
-    allowed = not refuse and not expired
-    if allowed:
-        result, reason = "applied", "installed"
-        tx.run("INSERT INTO installed VALUES (?,?,?,?,?)",
-               (generation, body["parent"], c.dump(body), fingerprint, tx.now))
-        tx.run("UPDATE appliance SET generation=?,hold=0 WHERE id=1", (generation,))
-    else:
-        result, reason = "rejected", "operator_refusal" if refuse else "expired"
-        tx.run("INSERT INTO refusal VALUES (?,?,?,?)", (generation, fingerprint, reason, tx.now))
-    ack = append(tx, node, key, "ack", {
-        "generation": generation, "parent": body["parent"], "digest": fingerprint,
-        "result": result, "reason": reason,
-    })
-    return {
-        "generation": generation, "result": result, "replayed": False,
-        "current_generation": generation if allowed else node["generation"], "outbox_sequence": ack["payload"]["sequence"],
-    }
+    return booking.receive_manifest(tx, signed, key, refuse=refuse)
 
 
 def outbox(tx: Tx, key: bytes, limit: int) -> dict:

@@ -124,7 +124,7 @@ def register_endpoint(tx: Tx, raw: dict) -> dict:
 
 
 def referenced(tx: Tx, attribute: str, code: str) -> bool:
-    plans = tx.rows("SELECT state, body FROM deployment WHERE state IN ('pending','applied')")
+    plans = tx.rows("SELECT state, body FROM deployment WHERE state IN ('pending','armed','cancelling','applied')")
     for plan in plans:
         body = unpack(plan["body"])
         if plan["state"] == "applied" and body["until"] <= tx.now:
@@ -141,7 +141,10 @@ def retire(tx: Tx, kind: str, code: str) -> dict:
     row = table[kind](tx, code)
     if row["active"]:
         if kind == "gateway":
-            used = tx.one("SELECT 1 FROM deployment WHERE gateway=? AND state='pending'", (code,))
+            used = tx.one(
+                "SELECT 1 FROM deployment WHERE gateway=? AND state IN ('pending','armed','cancelling')",
+                (code,),
+            )
             if used is None and row["active_plan"] is not None:
                 plan = tx.one("SELECT body FROM deployment WHERE gateway=? AND generation=?", (code, row["active_plan"]))
                 used = unpack(plan["body"])["until"] > tx.now
@@ -161,7 +164,13 @@ def overview(tx: Tx, site: str | None, after: str, limit: int) -> dict:
     for row in rows[:limit]:
         scope = gateway_view(row)
         scope["segments"] = gateway_segments(tx, row["code"])
-        pending = tx.one("SELECT generation FROM deployment WHERE gateway=? AND state='pending'", (row["code"],))
+        pending = tx.one(
+            "SELECT generation,state,activate_at FROM deployment WHERE gateway=? "
+            "AND state IN ('pending','armed','cancelling')",
+            (row["code"],),
+        )
         scope["pending"] = pending["generation"] if pending else None
+        scope["pending_state"] = pending["state"] if pending else None
+        scope["activate_at"] = pending["activate_at"] if pending else None
         result.append(scope)
     return {"gateways": result, "next": result[-1]["code"] if len(rows) > limit else None}

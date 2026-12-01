@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from .. import codec as c, policy
 from ..storage import Tx, unpack
-from . import delivery
+from . import booking, delivery
 
 
-def snapshot(tx: Tx, node) -> tuple[int, str | None, dict | None]:
-    plan = delivery.current(tx, node)
+def snapshot(tx: Tx, node, key: bytes) -> tuple[int, str | None, dict | None]:
+    booking.promote_due(tx, node, key)
+    refreshed = delivery.appliance(tx)
+    plan = delivery.current(tx, refreshed)
     if plan is None:
         return 0, None, None
     return plan["generation"], plan["digest"], unpack(plan["body"])
@@ -23,7 +25,7 @@ def enforcement(tx: Tx, node, body: dict | None, observed: dict) -> policy.Decis
 def capture(tx: Tx, key: bytes, observations) -> dict:
     node = delivery.verify_appliance(tx, key)
     batch = c.many(policy.flow, 1, 80)(observations)
-    scope = snapshot(tx, node)
+    scope = snapshot(tx, node, key)
     reports = []
     for item in batch:
         decision = enforcement(tx, node, scope[2], item)
@@ -42,7 +44,7 @@ def ingest_decisions(tx: Tx, key: bytes, observations) -> dict:
 
     node = delivery.verify_appliance(tx, key)
     batch = c.many(observed, 1, 80)(observations)
-    generation, digest, _ = snapshot(tx, node)
+    generation, digest, _ = snapshot(tx, node, key)
     sequences = []
     for record in batch:
         packet = delivery.append(tx, node, key, "flow", {
@@ -56,14 +58,14 @@ def ingest_decisions(tx: Tx, key: bytes, observations) -> dict:
 def evaluate(tx: Tx, key: bytes, raw) -> dict:
     node = delivery.verify_appliance(tx, key)
     flow = policy.flow(raw)
-    generation, digest, body = snapshot(tx, node)
+    generation, digest, body = snapshot(tx, node, key)
     choice = enforcement(tx, node, body, flow)
     return {"gateway": node["code"], "generation": generation, "digest": digest, **choice.payload()}
 
 
 def heartbeat(tx: Tx, key: bytes) -> dict:
     node = delivery.verify_appliance(tx, key)
-    generation, digest, _ = snapshot(tx, node)
+    generation, digest, _ = snapshot(tx, node, key)
     packet = delivery.append(tx, node, key, "heartbeat", {
         "generation": generation, "digest": digest,
         "state": "local_hold" if node["hold"] else "healthy",

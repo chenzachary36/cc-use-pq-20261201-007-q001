@@ -4,7 +4,7 @@ import secrets
 
 from . import codec as c, wire
 from .control import inventory, ledger, releases
-from .gateway import delivery
+from .gateway import booking, delivery
 from .storage import Tx, unpack
 
 CHALLENGE_MAX = 20 * 60
@@ -42,6 +42,8 @@ def respond(tx: Tx, envelope, key: bytes) -> dict:
         raise c.Rejected("wrong_gateway", "状态核对不属于本地网关")
     if not challenge["issued_at"] <= tx.now < challenge["until"]:
         raise c.Rejected("checkup_expired", "状态核对不在有效期内")
+    booking.promote_due(tx, node, key)
+    node = delivery.appliance(tx)
     current = delivery.current(tx, node)
     return wire.send({
         "kind": "checkup_response", "gateway": node["code"], "nonce": challenge["nonce"], "checked_at": tx.now,
@@ -71,7 +73,7 @@ def assessment(tx: Tx, gateway, body: dict) -> dict:
     control_head = gateway["stream_head"]
     if reported == expected and (reported == 0 or consistent):
         policy_status = "same_generation"
-    elif consistent and existing["state"] == "pending":
+    elif consistent and existing["state"] in ("pending", "armed", "cancelling"):
         policy_status = "application_receipt_needed"
     elif consistent:
         policy_status = "known_but_inactive_generation"

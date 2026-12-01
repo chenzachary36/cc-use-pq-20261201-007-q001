@@ -6,7 +6,9 @@ import unittest
 from pathlib import Path
 
 from campusguard import codec, wire
+from campusguard.control import booking as control_booking
 from campusguard.control import catalog, evidence, releases, review
+from campusguard.gateway import booking as gateway_booking
 from campusguard.gateway import delivery, inspection
 from campusguard.storage import Storage
 
@@ -81,9 +83,9 @@ class Lab(unittest.TestCase):
             "reviewer": "项目网安值班", "rationale": "确认训练服务和窗口",
         })
 
-    def plan(self, name="first-week", now=START, *, targets=None):
+    def plan(self, name="first-week", now=START, *, targets=None, activate_at=None):
         with self.control.transact(now) as tx:
-            return releases.schedule(tx, name, targets)["deliveries"]
+            return releases.schedule(tx, name, targets, activate_at)["deliveries"]
 
     def packet(self, now=START, code=NORTH, generation=1):
         with self.control.transact(now, writable=False) as tx:
@@ -92,6 +94,22 @@ class Lab(unittest.TestCase):
     def node_apply(self, message, now=START, code=NORTH, refuse=False):
         with self.nodes[code].transact(now) as tx:
             return delivery.apply(tx, message, KEYS[code], refuse=refuse)
+
+    def node_activate(self, now=START, code=NORTH):
+        with self.nodes[code].transact(now) as tx:
+            return gateway_booking.activate_now(tx, KEYS[code])
+
+    def ctl_cancel(self, generation, now=START, code=NORTH):
+        with self.control.transact(now) as tx:
+            return control_booking.cancel(tx, code, generation, KEYS[code])
+
+    def ctl_reschedule(self, generation, activate_at, now=START, code=NORTH):
+        with self.control.transact(now) as tx:
+            return control_booking.reschedule(tx, code, generation, activate_at, KEYS[code])
+
+    def node_directive(self, packet, now=START, code=NORTH, kind="cancel"):
+        with self.nodes[code].transact(now) as tx:
+            return gateway_booking.receive_directive(tx, packet, KEYS[code], kind)
 
     def send(self, packets, now=START, code=NORTH):
         with self.control.transact(now) as tx:

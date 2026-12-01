@@ -81,14 +81,23 @@ def check_live_inventory(tx: Tx, gateway: str, proposed: dict) -> None:
 
 def plan_view(item) -> dict:
     return {key: item[key] for key in (
-        "gateway", "generation", "parent", "release", "state", "digest", "planned_at", "applied_at", "settled_at", "review_id",
+        "gateway", "generation", "parent", "release", "state", "digest", "planned_at", "activate_at",
+        "applied_at", "settled_at", "review_id",
     )}
 
 
-def schedule(tx: Tx, name: str, targets: list[str] | None = None) -> dict:
+OPEN_STATES = ("pending", "armed", "cancelling")
+
+
+def schedule(tx: Tx, name: str, targets: list[str] | None = None, activate_at: int | None = None) -> dict:
     spec = unpack(release_record(tx, name)["spec"])
     if tx.now >= spec["until"]:
         raise c.Rejected("release_expired", "发布计划已经超期")
+    if activate_at is not None:
+        if not spec["from"] <= activate_at < spec["until"]:
+            raise c.Rejected("activate_outside_window", "预约接替时刻必须位于策略有效期内")
+        if activate_at <= tx.now:
+            raise c.Rejected("activate_outside_window", "预约接替时刻必须晚于当前时间")
     selected = sorted(targets if targets is not None else spec["gateways"])
     roster = []
     for code in selected:
@@ -100,11 +109,11 @@ def schedule(tx: Tx, name: str, targets: list[str] | None = None) -> dict:
         old = tx.one("SELECT * FROM deployment WHERE gateway=? AND release=? ORDER BY generation DESC LIMIT 1",
                      (code, name))
         if old:
-            if old["state"] in {"pending", "applied"}:
+            if old["state"] in {"pending", "armed", "cancelling", "applied"}:
                 roster.append({**plan_view(old), "reused": True})
                 continue
             raise c.Rejected("release_already_settled", "该计划已结束或遭拒，请用新编号重新准备")
-        if tx.one("SELECT 1 FROM deployment WHERE gateway=? AND state='pending'", (code,)):
+        if tx.one("SELECT 1 FROM deployment WHERE gateway=? AND state IN ('pending','armed','cancelling')", (code,)):
             raise c.Rejected("gateway_pending", "网关还有待确认的发布计划")
         from .review import require_current
         approval = require_current(tx, name, code)
@@ -119,11 +128,15 @@ def schedule(tx: Tx, name: str, targets: list[str] | None = None) -> dict:
         })
         digest = c.digest(manifest)
         tx.run(
-            "INSERT INTO deployment(gateway,generation,parent,release,planned_at,body,digest,review_id,state) "
-            "VALUES (?,?,?,?,?,?,?,?,'pending')",
-            (code, generation, manifest["parent"], name, tx.now, c.dump(manifest), digest, approval["id"]),
+            "INSERT INTO deployment(gateway,generation,parent,release,planned_at,activate_at,body,digest,review_id,state) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (code, generation, manifest["parent"], name, tx.now, activate_at, c.dump(manifest), digest,
+             approval["id"], "pending"),
         )
-        ledger.write(tx, "delivery_scheduled", code, {"release": name, "generation": generation, "digest": digest})
+        ledger.write(tx, "delivery_scheduled", code, {
+            "release": name, "generation": generation, "digest": digest,
+            "activate_at": activate_at,
+        })
         roster.append({**plan_view(deployment(tx, code, generation)), "reused": False})
     return {"release": name, "deliveries": roster}
 
@@ -133,16 +146,22 @@ def packet(tx: Tx, code: str, generation: int, key: bytes) -> dict:
     row = deployment(tx, code, generation)
     if row is None:
         raise c.missing("发布代际")
-    if row["state"] not in {"pending", "applied"}:
+    if row["state"] not in {"pending", "armed", "cancelling", "applied"}:
         raise c.Rejected("deployment_settled", "该代际已关闭或遭拒")
     body = unpack(row["body"])
-    return wire.send({"kind": "manifest", "manifest": body, "digest": row["digest"]}, "controller", key)
+    return wire.send(
+        {"kind": "manifest", "manifest": body, "digest": row["digest"], "activate_at": row["activate_at"]},
+        "controller", key,
+    )
 
 
 def latest(tx: Tx, code: str) -> dict:
     state = inventory.gateway_record(tx, code)
-    rows = tx.rows("SELECT * FROM deployment WHERE gateway=? AND state IN ('pending','applied') ORDER BY generation",
-                   (code,))
+    rows = tx.rows(
+        "SELECT * FROM deployment WHERE gateway=? AND state IN ('pending','armed','cancelling','applied') "
+        "ORDER BY generation",
+        (code,),
+    )
     return {
         "gateway": code, "needs_reconcile": bool(state["reconcile"]),
         "deployments": [
@@ -156,7 +175,7 @@ def latest(tx: Tx, code: str) -> dict:
 def acknowledge(tx: Tx, gateway, message: dict) -> dict:
     code = gateway["code"]
     row = deployment(tx, code, message["generation"])
-    if row is None or row["state"] != "pending":
+    if row is None or row["state"] not in ("pending", "cancelling"):
         raise c.Rejected("not_pending", "没有对应待确认的发布代际")
     if not hmac.compare_digest(row["digest"], message["digest"]):
         raise c.Rejected("manifest_mismatch", "确认的策略摘要与原下发不同")
@@ -170,6 +189,8 @@ def acknowledge(tx: Tx, gateway, message: dict) -> dict:
                (claimed, message["sequence"], code, row["generation"]))
         ledger.write(tx, "delivery_rejected", code, {"generation": row["generation"], "reason": message["reason"]})
         return {"state": "rejected", "generation": row["generation"]}
+    if row["activate_at"] is not None:
+        raise c.Rejected("unexpected_receipt", "预约策略必须以备妥或接替证据确认")
     body = unpack(row["body"])
     if claimed >= body["until"]:
         raise c.Rejected("late_ack", "策略应用时已超期")

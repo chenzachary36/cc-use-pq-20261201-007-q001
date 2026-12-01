@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS deployment (
     planned_at INTEGER NOT NULL,
     body TEXT NOT NULL,
     digest TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('pending','applied','closed','rejected')),
+    state TEXT NOT NULL CHECK(state IN ('pending','armed','cancelling','applied','closed','rejected','cancelled')),
+    activate_at INTEGER,
     applied_at INTEGER,
     settled_at INTEGER,
     receipt_sequence INTEGER,
@@ -74,8 +75,26 @@ CREATE TABLE IF NOT EXISTS deployment (
     PRIMARY KEY(gateway, generation)
 ) STRICT;
 
-CREATE UNIQUE INDEX IF NOT EXISTS pending_delivery ON deployment(gateway) WHERE state='pending';
+CREATE UNIQUE INDEX IF NOT EXISTS pending_delivery ON deployment(gateway)
+    WHERE state IN ('pending','armed','cancelling');
 CREATE UNIQUE INDEX IF NOT EXISTS current_delivery ON deployment(gateway) WHERE state='applied';
+
+CREATE TABLE IF NOT EXISTS schedule_directive (
+    gateway TEXT NOT NULL REFERENCES gateway(code),
+    directive_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('cancel','reschedule')),
+    generation INTEGER NOT NULL,
+    activate_at INTEGER,
+    fingerprint TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('issued','cancelled','rescheduled','refused')),
+    created_at INTEGER NOT NULL,
+    settled_at INTEGER,
+    reason TEXT,
+    receipt_sequence INTEGER,
+    PRIMARY KEY(gateway, directive_id),
+    FOREIGN KEY(gateway, generation) REFERENCES deployment(gateway, generation)
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS directive_fingerprint ON schedule_directive(gateway, fingerprint);
 
 CREATE TABLE IF NOT EXISTS receipt (
     gateway TEXT NOT NULL REFERENCES gateway(code),

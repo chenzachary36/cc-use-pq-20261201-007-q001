@@ -5,7 +5,7 @@ import ipaddress
 from .. import codec as c, policy, wire
 from ..gateway import messages
 from ..storage import Tx, unpack
-from . import inventory, ledger, releases
+from . import booking, inventory, ledger, releases
 
 FUTURE_TOLERANCE = 30
 
@@ -104,7 +104,8 @@ def stream_position(tx: Tx, gateway, packet: dict, fingerprint: str):
         raise c.Rejected("sequence_conflict", "同一网关序号已被不同内容使用")
     if sequence != gateway["stream_head"] + 1:
         raise c.Rejected("sequence_gap", "报文序号有缺口，需先补传")
-    if packet["kind"] == "ack" and packet["at"] < gateway["last_observed"]:
+    if packet["kind"] in ("ack", "armed", "switch", "lapse", "directive_ack") \
+            and packet["at"] < gateway["last_observed"]:
         raise c.Rejected("time_regression", "策略确认不能早于已接收的后续证据")
     if packet["at"] > tx.now + FUTURE_TOLERANCE:
         raise c.Rejected("time_outside_ingest", "报文时间超出可收录范围")
@@ -127,6 +128,14 @@ def receive_batch(tx: Tx, code: str, payload: object, key: bytes) -> dict:
             continue
         if event["kind"] == "ack":
             outcome = releases.acknowledge(tx, gateway, event)
+        elif event["kind"] == "armed":
+            outcome = booking.receive_armed(tx, gateway, event)
+        elif event["kind"] == "switch":
+            outcome = booking.receive_switch(tx, gateway, event)
+        elif event["kind"] == "lapse":
+            outcome = booking.receive_lapse(tx, gateway, event)
+        elif event["kind"] == "directive_ack":
+            outcome = booking.receive_directive_ack(tx, gateway, event)
         elif event["kind"] == "heartbeat":
             outcome = classify_heartbeat(tx, gateway, event)
         else:

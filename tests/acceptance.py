@@ -112,13 +112,92 @@ class Exercise:
         }
 
 
+    def scheduled_switch(self):
+        now = int(time.time())
+        boundary = now + 4
+        first = {
+            "release": "weekday-plan", "note": "周五下午课程",
+            "from": now - 30, "until": boundary + 60,
+            "targets": [NORTH],
+            "grants": [{"segment": "north-lab", "endpoint": "render-service",
+                        "from": now - 20, "until": boundary + 50}],
+        }
+        second = {
+            "release": "weekend-plan", "note": "周六清早另一组服务",
+            "from": boundary - 2, "until": now + 400,
+            "targets": [NORTH],
+            "grants": [{"segment": "north-lab", "endpoint": "render-service",
+                        "from": boundary - 1, "until": now + 380}],
+        }
+        self.ctl("draft", "--input", self.dump(first["release"] + ".json", first))
+        review = self.ctl("review", first["release"], NORTH)
+        self.ctl("approve", "--input", self.dump(first["release"] + "-approval.json", {
+            "release": first["release"], "gateway": NORTH, "reviewer": "网安值班",
+            "rationale": "已核对课期边界", "approval_digest": review["approval_digest"],
+        }))
+        self.ctl("draft", "--input", self.dump(second["release"] + ".json", second))
+        gen1 = self.ctl("schedule", first["release"])["deliveries"][0]["generation"]
+        plan_file = self.exchange("send-plan", "control", NORTH, gen1, "--folder", self.sandbox)
+        self.exchange("take-plan", "gateway", "--input", plan_file["path"])
+        batch = self.exchange("send-reports", "gateway", "--folder", self.sandbox)
+        receipts = self.exchange("take-reports", "control", "--input", batch["path"], "--folder", self.sandbox)
+        self.node("confirm", "--input", receipts["path"])
+        check(self.ctl("status", NORTH)["deployments"][-1]["state"] == "applied", "首版策略确认未入账")
+        # 第二版基于新父代际重新复核后，再提前收取：控制端只确认备妥，生效区间不变
+        review2 = self.ctl("review", second["release"], NORTH)
+        self.ctl("approve", "--input", self.dump(second["release"] + "-approval.json", {
+            "release": second["release"], "gateway": NORTH, "reviewer": "网安值班",
+            "rationale": "已核对周六服务接替边界", "approval_digest": review2["approval_digest"],
+        }))
+        gen2 = self.ctl("schedule", second["release"], "--activate-at", boundary)["deliveries"][0]["generation"]
+        staged = self.exchange("send-plan", "control", NORTH, gen2, "--folder", self.sandbox)
+        armed = self.exchange("take-plan", "gateway", "--input", staged["path"])
+        check(armed["result"] == "armed" and armed["activate_at"] == boundary, "网关未进入预约备妥状态")
+        reports = self.exchange("send-reports", "gateway", "--folder", self.sandbox)
+        self.exchange("take-reports", "control", "--input", reports["path"], "--folder", self.sandbox)
+        before = self.ctl("status", NORTH)["deployments"]
+        check([row["state"] for row in before] == ["applied", "armed"], "备妥确认不应改变当前生效代际")
+        # 边界两侧用同一通讯比对
+        permitted = self.node("evaluate", "--input", self.dump("probe.json", flow()))
+        check(permitted["generation"] == gen1, "边界前不应提前接替")
+        time.sleep(5)
+        # 模拟网关中途重启：重新打开数据库后到点自动接替
+        self.node("activate")
+        switched = self.node("evaluate", "--input", self.dump("probe-after.json", flow()))
+        check(switched["generation"] == gen2 and switched["allow"], "预约边界未按已复核计划接替")
+        # 迟到的撤回：切换已发生，网关拒绝且控制端保留真实历史
+        cancel = self.ctl("cancel-switch", NORTH, gen2, "--key", self.key)
+        directive_file = self.exchange("send-directive", "control", NORTH,
+                                       cancel["directive_id"], "--folder", self.sandbox)
+        late_answer = self.exchange("take-directive", "gateway", "--input", directive_file["path"])
+        check(late_answer["result"] == "refused" and late_answer["reason"] == "already_switched",
+              "迟到的撤回不应改写已发生的接替")
+        tail = self.exchange("send-reports", "gateway", "--folder", self.sandbox)
+        self.exchange("take-reports", "control", "--input", tail["path"], "--folder", self.sandbox)
+        chain = self.ctl("delivery-chain", NORTH, gen2)
+        check(chain["delivery"]["state"] == "applied"
+              and chain["delivery"]["applied_at"] >= boundary
+              and chain["delivery"]["activate_at"] == boundary,
+              "控制端生效区间必须来自真实接替证据，预约边界保持不变")
+        check(chain["receipt"]["kind"] == "switch", "缺少边界接替证据")
+        check(chain["receipt"]["claimed_at"] == chain["delivery"]["applied_at"], "生效时刻必须取自网关证据")
+        check(chain["directives"][0]["state"] == "refused", "迟到撤回的实际结果未如实入账")
+        coverage = self.ctl("coverage", NORTH, str(now - 30), str(boundary),
+                            "--endpoint", "render-service", "--segment", "north-lab")
+        check(any(row["generation"] == gen1 for row in coverage["coverage"]), "覆盖统计缺少旧代际区间")
+        return {"boundary": boundary, "switched_generation": gen2,
+                "late_cancel": late_answer["reason"], "receipt_kind": chain["receipt"]["kind"]}
+
+
 def main():
     with tempfile.TemporaryDirectory() as folder:
         scenario = Exercise(Path(folder))
         scenario.setup()
         release = scenario.release()
         synchronization = scenario.transfer()
-        print(json.dumps(scenario.verify(release, synchronization), ensure_ascii=False))
+        summary = scenario.verify(release, synchronization)
+        summary["scheduled_switch"] = scenario.scheduled_switch()
+        print(json.dumps(summary, ensure_ascii=False))
 
 
 if __name__ == "__main__":

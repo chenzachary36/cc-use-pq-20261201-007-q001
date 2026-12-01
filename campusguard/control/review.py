@@ -83,7 +83,8 @@ def withdraw(tx: Tx, name: str, gateway: str, reason: str) -> dict:
     if approval is None:
         raise c.missing("活动复核记录")
     existing = tx.one(
-        "SELECT state FROM deployment WHERE gateway=? AND release=? AND state IN ('pending','applied')",
+        "SELECT state FROM deployment WHERE gateway=? AND release=? AND state IN "
+        "('pending','armed','cancelling','applied')",
         (gateway, name),
     )
     if existing:

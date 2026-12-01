@@ -34,6 +34,9 @@ python3 -m campusguard gateway --db local/north.sqlite enroll north-edge --key l
 1. `control draft` 接受 `release`、`note`、`targets`、`from`、`until` 和 `grants`。许可含 `segment`、`endpoint`、`from` 和 `until`。时间为 UTC Unix 秒，含起点，到终点即失效。策略最长七天，空许可清单表示默认全部拒绝。目录中端点的地址、端口和指纹列表是明确允许集合。
 2. `preview` 返回与当前确认策略相比增加、减少和变更的许可，`probe` 可用 `at` 和 `flow` 的数组比对具体通讯。每个网关先用 `review` 取得待复核摘要，再用 `approve` 导入 `release`、`gateway`、`approval_digest`、`reviewer` 和 `rationale`。父策略或目录发生变化时重新检查，不沿用过期复核。下发前可收回复核。
 3. `schedule` 为已复核策略安排下发。如果指定多个网关，同一次排程整体成功或回退。每台网关同一时刻允许一项未确认交付。用 `exchange send-plan` 导出，用 `exchange take-plan` 收取。新代际在网关应用时立即接替父策略，尚未到新策略起点时会拒绝通讯。签收失败或超期拒绝不改变已应用代际。
+   - 预约切换：`schedule` 增加可选的 `--activate-at <UTC 秒>`。控制端仍提前导出清单，网关收取后进入 `armed`（已备妥、未生效）状态并持久化，即使断开控制端或中途重启，到约定边界也会按已复核清单自动接替；裁决、心跳或显式 `gateway activate` 都会触发到期处理。备妥确认只证明网关备妥，控制端的生效区间只在收到网关的 `switch` 接替证据后更新，`applied_at` 取自证据时刻而非排程编辑时刻。
+   - 撤回与改期：边界未到可用 `control cancel-switch`、`control reschedule` 导出签名指令，经 `exchange send-directive`/`take-directive` 交接。控制端用 `cancelling` 表示指令已发出但网关结果未确认，与网关确认后的 `cancelled`、`rescheduled`、`refused` 明确区分。指令在边界之后才送达时，网关按自身实际状态拒绝（如 `already_switched`），控制端如实入账，不用编辑时刻改写历史。
+   - 空窗与补发：旧清单先过期而新清单窗口未开始时，裁决保持拒绝；备妥清单到边界时已过期则登记 `lapse` 拒绝证据。任何补发的清单文件都按代际摘要做幂等重放，不能把已过期的许可重新打开。不带 `--activate-at` 的即时交付用法保持不变。
 4. 在网关用 `sample` 批量裁决带 `source`、`address`、`port`、`host`、`transport`、`tls_verified` 和 `pin` 的本地通讯元数据。实际执行组件可用 `record` 提供 `flow` 和 `actual` 对象。策略拒绝未知网段、非 TLS 通讯、未核验握手和证书指纹不符的会话。用 `hold` 暂停本地放行，下一次成功应用新代际后恢复。
 5. 用 `exchange send-reports`、`take-reports`、`take-confirmation` 交付报文。报文按连续序号正常收录，相同签名报文重送得到相同的收录凭证。控制端如已收录但尚未写出回执文件，只需重新交付原转包。每个文件名绑定网关和序号范围，已有不同内容不覆盖。也可用 `gateway outbox`、`control upload`、`gateway confirm` 直接交接 JSON。
 6. 接管人员可查 `delivery-chain`、`fleet`、`coverage`、`arrivals` 和 `triage`。正处置中的异常会按优先级显示。查到异常后可登记复核及关闭，关闭记录不清除网关策略差异。覆盖统计来自已确认策略和时间窗，通讯证据是否完整应另查收录进度。

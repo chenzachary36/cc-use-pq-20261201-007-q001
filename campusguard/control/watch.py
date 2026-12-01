@@ -22,6 +22,12 @@ def installed_window(plan, now: int) -> str:
 def pending_status(plan, now: int) -> str | None:
     if plan is None:
         return None
+    if plan["state"] == "cancelling":
+        return "waiting_for_directive_receipt"
+    if plan["state"] == "armed":
+        if plan["activate_at"] <= now:
+            return "switch_due"
+        return "armed_awaiting_switch"
     latency = now - plan["planned_at"]
     if installed_window(plan, now) == "expired":
         return "waiting_for_expired_manifest_receipt"
@@ -48,7 +54,10 @@ def last_heartbeat(tx: Tx, code: str):
 def health_row(tx: Tx, node) -> dict:
     code = node["code"]
     current = releases.deployment(tx, code, node["active_plan"]) if node["active_plan"] else None
-    queued = tx.one("SELECT * FROM deployment WHERE gateway=? AND state='pending'", (code,))
+    queued = tx.one(
+        "SELECT * FROM deployment WHERE gateway=? AND state IN ('pending','armed','cancelling')",
+        (code,),
+    )
     heartbeat = last_heartbeat(tx, code)
     age = max(0, tx.now - heartbeat["observed_at"]) if heartbeat else None
     staleness = age is None or age >= HEARTBEAT_MAX_AGE
@@ -61,8 +70,10 @@ def health_row(tx: Tx, node) -> dict:
         state = "retired"
     elif node["reconcile"]:
         state = "needs_reconcile"
-    elif pending in ("receipt_overdue", "waiting_for_expired_manifest_receipt"):
+    elif pending in ("receipt_overdue", "waiting_for_expired_manifest_receipt", "switch_due"):
         state = "delivery_attention"
+    elif pending == "waiting_for_directive_receipt":
+        state = "directive_attention"
     elif timing != "in_window":
         state = timing
     elif staleness:
@@ -79,6 +90,8 @@ def health_row(tx: Tx, node) -> dict:
         "active_generation": node["active_plan"] or 0,
         "confirmed_window": timing,
         "pending_generation": queued["generation"] if queued else None,
+        "pending_state": queued["state"] if queued else None,
+        "activate_at": queued["activate_at"] if queued else None,
         "pending_status": pending,
         "last_heartbeat": heartbeat,
         "heartbeat_observed_age": age,
@@ -121,7 +134,6 @@ def timeline(tx: Tx, code: str, *, after: int, limit: int) -> dict:
         })
     return {"gateway": code, "deliveries": entries, "next": entries[-1]["generation"] if len(deployments) > limit else None}
 
-
 def explain(tx: Tx, code: str, sequence: int) -> dict:
     inventory.gateway_record(tx, code)
     row = tx.one("SELECT * FROM receipt WHERE gateway=? AND sequence=?", (code, sequence))
@@ -159,15 +171,25 @@ def chain(tx: Tx, code: str, generation: int) -> dict:
     statement = None
     if installed["receipt_sequence"] is not None:
         received = tx.one(
-            "SELECT sequence,claimed_at,received_at,response FROM receipt WHERE gateway=? AND sequence=?",
+            "SELECT sequence,claimed_at,received_at,kind,response FROM receipt WHERE gateway=? AND sequence=?",
             (code, installed["receipt_sequence"]),
         )
         statement = {
             **dict(received), "response": unpack(received["response"]),
         }
+    directives = [
+        {key: row[key] for key in (
+            "directive_id", "kind", "activate_at", "state", "created_at", "settled_at",
+            "reason", "receipt_sequence",
+        )}
+        for row in tx.rows(
+            "SELECT * FROM schedule_directive WHERE gateway=? AND generation=? ORDER BY directive_id",
+            (code, generation),
+        )
+    ]
     return {
         "delivery": releases.plan_view(installed),
-        "approval": dict(record), "receipt": statement,
+        "approval": dict(record), "receipt": statement, "directives": directives,
         "effective_window": {"from": frozen["from"], "until": frozen["until"]},
-        "terminal_state": installed["state"] in {"rejected", "closed"},
+        "terminal_state": installed["state"] in {"rejected", "closed", "cancelled"},
     }

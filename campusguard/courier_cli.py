@@ -12,6 +12,8 @@ def register(modes, identifier, generation, limit) -> None:
     shapes = {
         "send-plan": ("向交换目录导出策略", "control", False, True),
         "take-plan": ("从交换目录收取策略", "gateway", True, False),
+        "send-directive": ("向交换目录导出预约撤回或改期指令", "control", False, True),
+        "take-directive": ("从交换目录收取预约撤回或改期指令", "gateway", True, False),
         "send-reports": ("导出尚未确认的网关报文", "gateway", False, True),
         "take-reports": ("收录网关报文并写出收录凭证", "control", True, True),
         "take-confirmation": ("收取签名凭证并确认本地队列", "gateway", True, False),
@@ -27,6 +29,9 @@ def register(modes, identifier, generation, limit) -> None:
         if action == "send-plan":
             command.add_argument("code", type=identifier)
             command.add_argument("generation", type=generation)
+        if action == "send-directive":
+            command.add_argument("code", type=identifier)
+            command.add_argument("directive_id", type=generation)
         if action == "take-plan":
             command.add_argument("--refuse", action="store_true")
         if action == "send-reports":
@@ -41,6 +46,10 @@ def run(args, now: int):
         return exchange.outbound_plan(store, args.folder, key, now, args.code, args.generation)
     if args.action == "take-plan":
         return exchange.inbound_plan(store, args.input, key, now, refuse=args.refuse)
+    if args.action == "send-directive":
+        return exchange.outbound_directive(store, args.folder, key, now, args.code, args.directive_id)
+    if args.action == "take-directive":
+        return exchange.inbound_directive(store, args.input, key, now)
     if args.action == "send-reports":
         return exchange.outbound_observations(store, args.folder, key, now, args.limit)
     if args.action == "take-reports":

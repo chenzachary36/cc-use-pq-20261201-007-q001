@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Callable
 
 from . import codec as c, wire
-from .control import evidence, releases
-from .gateway import delivery
+from .control import booking, evidence, releases
+from .gateway import booking as gateway_booking, delivery
 from .storage import Storage
 
 
@@ -68,7 +68,7 @@ def check_name(path: Path, expected: str) -> None:
 
 def inbound_plan(store: Storage, path: Path, key: bytes, now: int, *, refuse: bool) -> dict:
     item = read_regular(path)
-    body, _ = delivery.manifest_packet(item, key)
+    body, _, _ = gateway_booking.manifest_packet(item, key)
     check_name(path, filename("plan", body["gateway"], body["generation"]))
     with store.transact(now) as tx:
         return delivery.apply(tx, item, key, refuse=refuse)
@@ -78,6 +78,26 @@ def outbound_plan(store: Storage, directory: Path, key: bytes, now: int, code: s
     with store.transact(now, writable=False) as tx:
         item = releases.packet(tx, code, generation, key)
     return atomic_put(directory, filename("plan", code, generation), item)
+
+
+def outbound_directive(store: Storage, directory: Path, key: bytes, now: int,
+                       code: str, directive_id: int) -> dict:
+    with store.transact(now, writable=False) as tx:
+        item = booking.directive_packet(tx, code, directive_id, key)
+        row = tx.one("SELECT kind FROM schedule_directive WHERE gateway=? AND directive_id=?",
+                     (code, directive_id))
+    return atomic_put(directory, filename(row["kind"], code, directive_id), item)
+
+
+def inbound_directive(store: Storage, path: Path, key: bytes, now: int) -> dict:
+    item = read_regular(path)
+    payload = wire.receive(item, "controller", key)
+    kind = payload.get("kind")
+    if kind not in ("cancel", "reschedule"):
+        raise c.bad("交换文件不是预约撤回或改期指令")
+    check_name(path, filename(kind, payload["gateway"], payload["directive_id"]))
+    with store.transact(now) as tx:
+        return gateway_booking.receive_directive(tx, item, key, kind)
 
 
 def bounds(packets: list[dict], key: bytes, gateway: str, role: str, extract: Callable) -> tuple[int, int]:

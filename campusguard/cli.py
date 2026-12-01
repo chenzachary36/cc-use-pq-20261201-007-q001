@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import checkup, codec as c, courier_cli, wire
-from .control import catalog, coverage, evidence, inventory, ledger, preview, releases, reports, review, snapshot, triage, watch
+from .control import booking, catalog, coverage, evidence, inventory, ledger, preview, releases, reports, review, snapshot, triage, watch
 from .gateway import delivery, inspection
 from .storage import Storage
 
@@ -86,7 +86,24 @@ def schedule(tx, args):
     targets = args.gateway
     if targets and len(set(targets)) != len(targets):
         raise c.bad("目标网关重复")
-    return releases.schedule(tx, args.name, targets)
+    return releases.schedule(tx, args.name, targets, args.activate_at)
+
+
+def cancel_switch(tx, args):
+    return booking.cancel(tx, args.code, args.generation, wire.read_key(args.key))
+
+
+def reschedule_switch(tx, args):
+    return booking.reschedule(tx, args.code, args.generation, args.activate_at, wire.read_key(args.key))
+
+
+def directive_packet(tx, args):
+    return booking.directive_packet(tx, args.code, args.directive_id, wire.read_key(args.key))
+
+
+def activate_gateway(tx, args):
+    from .gateway import booking as gateway_booking
+    return gateway_booking.activate_now(tx, wire.read_key(args.key))
 
 
 def inspect_findings(tx, args):
@@ -169,7 +186,17 @@ CONTROL = {
                                "收回尚未开始交付的复核", (NAME, CODE, flag("reason", type=text_argument)), True),
     "review-history": Command(lambda t, a: review.past(t, a.name, a.code, a.after, a.limit),
                               "列出历史复核及撤销", (NAME, CODE, AFTER, LIMIT)),
-    "schedule": Command(schedule, "分配网关下发代际", (NAME, flag("--gateway", action="append", type=identifier)), True),
+    "schedule": Command(schedule, "分配网关下发代际，可用 --activate-at 预约接替时刻", (
+        NAME, flag("--gateway", action="append", type=identifier),
+        flag("--activate-at", type=numeric(c.stamp), default=None),
+    ), True),
+    "cancel-switch": Command(cancel_switch, "撤回尚未接替的预约切换并导出签名指令", (CODE, GEN, KEY), True),
+    "reschedule": Command(reschedule_switch, "改期尚未接替的预约切换并导出签名指令", (
+        CODE, GEN, KEY, flag("activate_at", type=numeric(c.stamp)),
+    ), True),
+    "directive-packet": Command(directive_packet, "重新导出一条预约撤回或改期指令", (
+        CODE, flag("directive_id", type=numeric(c.seq)), KEY,
+    )),
     "packet": Command(plan_packet, "导出签名的完整策略", (CODE, GEN, KEY)),
     "status": Command(lambda t, a: releases.latest(t, a.code), "查看实际确认与待下发状态", (CODE,)),
     "upload": Command(upload, "收录网关报文并回送签名收录凭证", (CODE, FILE, KEY), True),
@@ -231,6 +258,7 @@ GATEWAY_COMMANDS = {
     "heartbeat": Command(lambda t, a: inspection.heartbeat(t, wire.read_key(a.key)),
                          "确认本地已见代际及运行状态", (KEY,), True),
     "hold": Command(edit_hold, "关闭本地放行直至成功应用下一版策略", (KEY,), True),
+    "activate": Command(activate_gateway, "立即处理已到接替边界的预约策略", (KEY,), True),
     "checkup-reply": Command(lambda t, a: checkup.respond(t, read(a.input), wire.read_key(a.key)),
                              "在当前网关签出与请求关联的状态证明", (FILE, KEY), True),
     "outbox": Command(dump_batches, "导出尚未确认收录的报文", (KEY, LIMIT)),
